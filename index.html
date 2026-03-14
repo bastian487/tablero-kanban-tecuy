@@ -680,18 +680,27 @@ footer a:hover { text-decoration: underline; }
 .color-dot.selected { border-color: var(--text); }
 
 /* ─── PRINT / PDF ─── */
-@media print {
-  @page { size: A4 landscape; margin: 12mm; }
-  .toolbar, .filter-bar, footer, .btn-add-note,
-  .note-actions, .note-tag-add, .note-action-btn,
-  .note-move-btns, .priority-select { display: none !important; }
-  body { background: white; font-size: 10pt; }
-  .app-header { position: static; }
-  .board-wrap { padding: 0; }
-  .board { grid-template-columns: repeat(4, 1fr); gap: 10px; min-height: auto; }
-  .column { box-shadow: none; border: 1.5px solid #ccc; break-inside: avoid; }
-  .note { box-shadow: none; border: 1px solid #ddd; break-inside: avoid; }
-  .note-actions { display: none; }
+/* ─── PDF OVERLAY ─── */
+.pdf-overlay {
+  position: fixed; inset: 0; background: rgba(10,20,30,0.82);
+  z-index: 3000; display: none; flex-direction: column;
+  align-items: center; justify-content: center; gap: 18px;
+  backdrop-filter: blur(6px);
+}
+.pdf-overlay.open { display: flex; }
+.pdf-spinner {
+  width: 52px; height: 52px; border-radius: 50%;
+  border: 4px solid rgba(255,255,255,0.15);
+  border-top-color: var(--blue);
+  animation: spin 0.8s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+.pdf-overlay p {
+  color: white; font-family: 'Syne', sans-serif;
+  font-size: 1rem; font-weight: 700; letter-spacing: 0.3px;
+}
+.pdf-overlay small {
+  color: rgba(255,255,255,0.5); font-size: 0.8rem; margin-top: -8px;
 }
 
 /* ─── RESPONSIVE ─── */
@@ -1388,18 +1397,247 @@ function tryLoadLocal() {
 }
 
 // ═══════════════════════════════════════════
-// EXPORT PDF
+// EXPORT PDF — html2canvas + jsPDF
 // ═══════════════════════════════════════════
-function exportPDF() {
-  // Collect current textarea values into notes
+async function exportPDF() {
+  // Flush textarea values into state
   Object.values(notes).forEach(n => {
     const titleEl   = document.querySelector(`#note-${n.id} .note-title`);
     const contentEl = document.querySelector(`#note-${n.id} .note-content`);
     if(titleEl)   n.title   = titleEl.value;
     if(contentEl) n.content = contentEl.value;
   });
-  // Open all notes (they're already visible) and print
-  window.print();
+
+  if (typeof html2canvas === 'undefined' || typeof window.jspdf === 'undefined') {
+    showToast('⏳ Cargando librerías PDF, intentá de nuevo en unos segundos…', 'warning');
+    return;
+  }
+
+  const overlay = document.getElementById('pdfOverlay');
+  const msgEl   = document.getElementById('pdfMsg');
+  overlay.classList.add('open');
+  await new Promise(r => setTimeout(r, 80));
+
+  // A4 landscape dimensions
+  const PAGE_W_MM = 297;
+  const PAGE_H_MM = 210;
+  const M = 10; // margin mm
+  const usableW = PAGE_W_MM - M * 2;
+  const usableH = PAGE_H_MM - M * 2;
+
+  const { jsPDF } = window.jspdf;
+  const pdf = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+
+  // html2canvas shared options
+  const canvasOpts = {
+    scale: 2,
+    useCORS: true,
+    allowTaint: true,
+    logging: false,
+    backgroundColor: '#f0f4f8',
+    onclone: (cloneDoc) => {
+      // Hide interactive/UI-only elements in the capture
+      cloneDoc.querySelectorAll(
+        '.toolbar, .filter-bar, .pdf-overlay, .btn-add-note,' +
+        '.note-actions, .note-tag-add, .note-action-btn,' +
+        '.note-move-btns, .priority-select, .color-picker-row'
+      ).forEach(el => el.style.display = 'none');
+      // Freeze animations
+      cloneDoc.querySelectorAll('*').forEach(el => {
+        el.style.animation = 'none';
+        el.style.transition = 'none';
+      });
+      // Expand all textareas to full content
+      cloneDoc.querySelectorAll('textarea').forEach(ta => {
+        ta.style.height = 'auto';
+        ta.style.overflow = 'visible';
+        ta.style.minHeight = '0';
+      });
+      // Make header static
+      const hdr = cloneDoc.querySelector('.app-header');
+      if (hdr) hdr.style.position = 'static';
+    }
+  };
+
+  // Renders el → canvas → adds to PDF page
+  async function addPage(el, label, isFirst) {
+    if (!el) { console.warn('Missing el for:', label); return; }
+    msgEl.textContent = `Renderizando: ${label}…`;
+    await new Promise(r => setTimeout(r, 40));
+
+    const canvas  = await html2canvas(el, canvasOpts);
+    const imgData = canvas.toDataURL('image/jpeg', 0.93);
+    const aspect  = canvas.height / canvas.width;
+
+    // Scale to fit usable area, preserving aspect ratio
+    let rW = usableW;
+    let rH = rW * aspect;
+    if (rH > usableH) { rH = usableH; rW = rH / aspect; }
+
+    if (!isFirst) pdf.addPage();
+
+    // Center on page
+    const x = M + (usableW - rW) / 2;
+    const y = M + (usableH - rH) / 2;
+    pdf.addImage(imgData, 'JPEG', x, y, rW, rH);
+
+    drawFooter(pdf);
+  }
+
+  function drawFooter(doc) {
+    doc.setFillColor(15, 25, 35);
+    doc.rect(0, PAGE_H_MM - 8, PAGE_W_MM, 8, 'F');
+    doc.setFontSize(7.5);
+    doc.setFont('helvetica', 'normal');
+    const team    = document.getElementById('teamName')?.value || '';
+    const week    = document.getElementById('weekNum')?.value  || '';
+    const from    = document.getElementById('dateFrom')?.value || '';
+    const to      = document.getElementById('dateTo')?.value   || '';
+    const leftTxt = [team, week ? `Semana ${week}` : '', from && to ? `${from} → ${to}` : '']
+                      .filter(Boolean).join('  ·  ') || 'TECuy — Tablero Kanban';
+    doc.setTextColor(140, 165, 185);
+    doc.text(leftTxt, M, PAGE_H_MM - 3);
+    doc.setTextColor(0, 144, 212);
+    doc.text('tecuy.org', PAGE_W_MM - M, PAGE_H_MM - 3, { align: 'right' });
+    doc.setTextColor(140, 165, 185);
+    doc.text('Copyright © 2026 — Sebastián Dutruel', PAGE_W_MM / 2, PAGE_H_MM - 3, { align: 'center' });
+  }
+
+  // Helper: build an off-screen wrapper div with fixed width
+  function makeWrapper(width = 1280) {
+    const el = document.createElement('div');
+    el.style.cssText = `
+      position: fixed; left: -9999px; top: 0;
+      width: ${width}px;
+      background: #f0f4f8;
+      font-family: 'DM Sans', sans-serif;
+      padding: 0;
+    `;
+    document.body.appendChild(el);
+    return el;
+  }
+
+  try {
+    // ── PAGE 1: Header + metadata strip + all 4 columns ──────────────────
+    // We render the full board at a fixed width so every column is visible
+    msgEl.textContent = 'Preparando tablero…';
+
+    const wrapBoard = makeWrapper(1400);
+
+    // Clone header
+    const hdrClone = document.querySelector('.app-header')?.cloneNode(true);
+    if (hdrClone) {
+      hdrClone.style.position = 'static';
+      hdrClone.style.boxShadow = 'none';
+      wrapBoard.appendChild(hdrClone);
+    }
+
+    // Metadata bar (team, dates)
+    const team  = document.getElementById('teamName')?.value  || '';
+    const week  = document.getElementById('weekNum')?.value   || '';
+    const from  = document.getElementById('dateFrom')?.value  || '';
+    const to    = document.getElementById('dateTo')?.value    || '';
+    if (team || week || from) {
+      const metaBar = document.createElement('div');
+      metaBar.style.cssText = `
+        background: #1a2b3c; color: rgba(255,255,255,0.75);
+        padding: 8px 24px; display: flex; gap: 20px;
+        font-family: 'DM Sans', sans-serif; font-size: 13px;
+        align-items: center;
+      `;
+      const parts = [];
+      if (team) parts.push(`<span><strong style="color:#0090D4">Equipo:</strong> ${team}</span>`);
+      if (week) parts.push(`<span><strong style="color:#0090D4">Semana:</strong> ${week}</span>`);
+      if (from && to) parts.push(`<span><strong style="color:#0090D4">Período:</strong> ${from} → ${to}</span>`);
+      metaBar.innerHTML = parts.join('<span style="opacity:0.3;margin:0 4px">|</span>');
+      wrapBoard.appendChild(metaBar);
+    }
+
+    // Clone the 4-column board grid
+    const boardEl = document.getElementById('board');
+    const boardClone = boardEl?.cloneNode(true);
+    if (boardClone) {
+      boardClone.style.cssText = `
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 14px;
+        padding: 16px 20px 20px;
+        min-height: auto;
+        background: #f0f4f8;
+      `;
+      // Remove empty-state min-heights so columns shrink to content
+      boardClone.querySelectorAll('.column').forEach(col => {
+        col.style.minHeight = 'auto';
+      });
+      boardClone.querySelectorAll('.col-body').forEach(body => {
+        body.style.minHeight = '60px';
+        body.style.maxHeight = 'none';
+        body.style.overflow = 'visible';
+      });
+      wrapBoard.appendChild(boardClone);
+    }
+
+    await new Promise(r => setTimeout(r, 120));
+    await addPage(wrapBoard, 'Tablero completo', true);
+    document.body.removeChild(wrapBoard);
+
+    // ── PAGE 2: Column-by-column detail (for boards with many notes) ──────
+    // Only add detail pages if any column has notes
+    const colsWithNotes = COLS.filter(col =>
+      Object.values(notes).some(n => n.colId === col.id)
+    );
+
+    if (colsWithNotes.length > 0) {
+      // Two columns per page
+      const pairs = [];
+      for (let i = 0; i < COLS.length; i += 2) pairs.push(COLS.slice(i, i + 2));
+
+      for (const pair of pairs) {
+        const wrapPair = makeWrapper(1000);
+        wrapPair.style.padding = '16px 20px';
+
+        const grid = document.createElement('div');
+        grid.style.cssText = 'display:grid;grid-template-columns:1fr 1fr;gap:16px;';
+
+        for (const col of pair) {
+          const colEl = document.getElementById(`col-${col.id}`);
+          if (!colEl) continue;
+          const colClone = colEl.cloneNode(true);
+          colClone.style.minHeight = 'auto';
+          colClone.querySelectorAll('.col-body').forEach(b => {
+            b.style.minHeight = '40px';
+            b.style.maxHeight = 'none';
+            b.style.overflow  = 'visible';
+          });
+          grid.appendChild(colClone);
+        }
+
+        wrapPair.appendChild(grid);
+        await new Promise(r => setTimeout(r, 80));
+        await addPage(wrapPair, `Detalle: ${pair.map(c => colTitles[c.id]).join(' + ')}`, false);
+        document.body.removeChild(wrapPair);
+      }
+    }
+
+    // ── Save PDF ───────────────────────────────────────────────────────────
+    msgEl.textContent = 'Guardando PDF…';
+    await new Promise(r => setTimeout(r, 200));
+
+    const teamName = document.getElementById('teamName')?.value || 'kanban';
+    const weekNum  = document.getElementById('weekNum')?.value  || '00';
+    const raw  = `kanban-${teamName}-semana${weekNum}.pdf`;
+    const fname = raw.toLowerCase().replace(/\s+/g, '-').replace(/[^a-z0-9\-\.]/g, '');
+    pdf.save(fname || 'kanban-tecuy.pdf');
+
+    overlay.classList.remove('open');
+    const totalPages = 1 + (colsWithNotes.length > 0 ? 2 : 0);
+    showToast(`📄 PDF exportado — ${totalPages} páginas A4 landscape`, 'success');
+
+  } catch (err) {
+    overlay.classList.remove('open');
+    console.error('PDF error:', err);
+    showToast('❌ Error al generar el PDF: ' + err.message, 'warning');
+  }
 }
 
 // ═══════════════════════════════════════════
@@ -1419,5 +1657,14 @@ window.addEventListener('keydown', e => {
   if((e.ctrlKey||e.metaKey) && e.key==='s') { e.preventDefault(); saveBoard(); }
 });
 </script>
+
+<!-- PDF OVERLAY -->
+<div class="pdf-overlay" id="pdfOverlay">
+  <div class="pdf-spinner"></div>
+  <p id="pdfMsg">Generando PDF…</p>
+  <small>Esto puede tomar unos segundos</small>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
 </body>
 </html>
